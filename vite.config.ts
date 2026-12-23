@@ -7,31 +7,44 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.svg', 'apple-touch-icon.png', 'icon-192.png', 'icon-512.png'],
+      includeAssets: [
+        'suvadi-mark.svg',
+        'suvadi-apple-touch-icon.png',
+        'suvadi-app-icon-192.png',
+        'suvadi-app-icon-512.png',
+        'suvadi-maskable-512.png',
+      ],
       manifest: {
-        name: 'Second Brain',
-        short_name: 'Second Brain',
-        description: 'Private, local-first Obsidian-compatible capture, multimodal search, and organizing assistant.',
+        name: 'Suvadi',
+        short_name: 'Suvadi',
+        description: 'Private, phone-first memory app for notes, photos, and voice memos.',
         start_url: '/',
         display: 'standalone',
-        background_color: '#F6F4EF',
-        theme_color: '#B85024',
+        background_color: '#f7fafa',
+        theme_color: '#f7fafa',
         icons: [
           {
-            src: '/icon-192.png',
+            src: '/suvadi-app-icon-192.png',
             sizes: '192x192',
             type: 'image/png',
+            purpose: 'any',
           },
           {
-            src: '/icon-512.png',
+            src: '/suvadi-app-icon-512.png',
             sizes: '512x512',
             type: 'image/png',
-            purpose: 'any maskable',
+            purpose: 'any',
+          },
+          {
+            src: '/suvadi-maskable-512.png',
+            sizes: '512x512',
+            type: 'image/png',
+            purpose: 'maskable',
           },
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,svg,png,webmanifest}'],
+        globPatterns: ['**/*.{js,css,html,svg,png,woff2,webmanifest}'],
         runtimeCaching: [
           {
             urlPattern: /^https:\/\/generativelanguage\.googleapis\.com\//,

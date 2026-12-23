@@ -91,6 +91,12 @@ export class OrganizeQueue {
       return;
     }
 
+    if (this.debounceMs <= 0) {
+      this.clearTimers();
+      void this.executeRun();
+      return;
+    }
+
     this.clearTimers();
     this.targetTimeMs = Date.now() + this.debounceMs;
     const initialSecs = Math.max(1, Math.ceil(this.debounceMs / 1000));
