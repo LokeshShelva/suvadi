@@ -1,4 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ActionItems,
+  AIUnderstanding,
+  ArchiveAction,
+  Lightbox,
+  Notice,
+  RawMedia,
+  RawNote,
+  SearchMetadata,
+  Sheet,
+  type Media,
+} from '../../../design-system/components.jsx';
 import {
   createVaultToolkit,
   extractWikilinkTarget,
@@ -6,19 +18,46 @@ import {
   serializeCompanionNote,
   type CompanionNote,
 } from '../../vault';
+import { getExtension } from '../../vault/path';
 import { useApp } from '../AppContext';
-import { VaultMediaBlock } from '../components/VaultMedia';
-import { IconArchive, IconClose } from '../components/Icons';
+import { useDialogA11y } from '../useDialogA11y';
+
+function isImagePath(path: string): boolean {
+  return ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'heif'].includes(getExtension(path));
+}
+
+function isAudioPath(path: string): boolean {
+  return ['m4a', 'mp4', 'webm', 'ogg', 'mp3', 'wav'].includes(getExtension(path));
+}
+
+function parseBulletPoints(text: string): string[] {
+  return text
+    .split('\n')
+    .map((line) => line.replace(/^[-*•]\s+/, '').trim())
+    .filter((line) => line.length > 0);
+}
+
+interface ResolvedMediaEntry {
+  path: string;
+  media: Media;
+}
 
 export function NoteDetailModal() {
-  const { fs, searchIndex, openNotePath, setOpenNotePath, refreshVault, showToast } = useApp();
+  const { fs, searchIndex, enrichedPaths, openNotePath, setOpenNotePath, refreshVault, showToast } = useApp();
   const [note, setNote] = useState<CompanionNote | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
-  const [confirmArchive, setConfirmArchive] = useState(false);
+  const [resolvedMedia, setResolvedMedia] = useState<ResolvedMediaEntry[]>([]);
+  const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+
+  const sheetRef = useDialogA11y(Boolean(openNotePath) && lightboxIdx === null, () => {
+    setOpenNotePath(null);
+  });
+  const lightboxRef = useDialogA11y(lightboxIdx !== null, () => {
+    setLightboxIdx(null);
+  });
 
   useEffect(() => {
-    setConfirmArchive(false);
+    setLightboxIdx(null);
     setError(null);
     if (!openNotePath) {
       setNote(null);
@@ -37,6 +76,50 @@ export function NoteDetailModal() {
       active = false;
     };
   }, [fs, openNotePath]);
+
+  const mediaPaths = useMemo(
+    () => note?.frontmatter.raw_media.map((m) => extractWikilinkTarget(m)) ?? [],
+    [note],
+  );
+  const mediaKey = mediaPaths.join('|');
+
+  useEffect(() => {
+    if (mediaPaths.length === 0) {
+      setResolvedMedia([]);
+      return;
+    }
+    let active = true;
+    const urls: string[] = [];
+
+    (async () => {
+      const next: ResolvedMediaEntry[] = [];
+      for (const mp of mediaPaths) {
+        if (!isImagePath(mp) && !isAudioPath(mp)) {
+          next.push({ path: mp, media: { missing: true, path: mp } });
+          continue;
+        }
+        try {
+          const { blob } = await fs.readBinary(mp);
+          if (!active) return;
+          const url = URL.createObjectURL(blob);
+          urls.push(url);
+          if (isImagePath(mp)) {
+            next.push({ path: mp, media: { type: 'image', src: url, alt: mp } });
+          } else {
+            next.push({ path: mp, media: { type: 'audio', src: url } });
+          }
+        } catch {
+          next.push({ path: mp, media: { missing: true, path: mp } });
+        }
+      }
+      if (active) setResolvedMedia(next);
+    })();
+
+    return () => {
+      active = false;
+      for (const u of urls) URL.revokeObjectURL(u);
+    };
+  }, [fs, mediaKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!openNotePath) return null;
 
@@ -63,155 +146,86 @@ export function NoteDetailModal() {
     await refreshVault();
   };
 
-  const mediaPaths = note?.frontmatter.raw_media.map((m) => extractWikilinkTarget(m)) ?? [];
+  const title = note?.frontmatter.title || openNotePath;
+  const metaParts: string[] = [];
+  if (note?.frontmatter.folder) metaParts.push(note.frontmatter.folder);
+  if (note?.frontmatter.date) metaParts.push(note.frontmatter.date);
+  const tagLine = note?.frontmatter.tags.map((t) => `#${t}`).join(' ') ?? '';
+  const fullMetaLine = [metaParts.join(' · '), tagLine].filter(Boolean).join(' · ');
+
+  const aiPoints = note?.aiUnderstanding ? parseBulletPoints(note.aiUnderstanding) : [];
+  const actionItems =
+    note?.actionItems.map((line) => ({
+      done: /^-\s*\[x\]\s+/i.test(line),
+      text: line.replace(/^-\s*\[[ xX]\]\s+/, ''),
+    })) ?? [];
+
+  const lightboxEntry = lightboxIdx !== null ? resolvedMedia[lightboxIdx] : undefined;
+  const lightboxImgSrc =
+    lightboxEntry && 'type' in lightboxEntry.media && lightboxEntry.media.type === 'image'
+      ? lightboxEntry.media.src
+      : null;
 
   return (
     <>
-      <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Note details">
-        <div className="modal-sheet">
-          <div className="modal-header">
-            <h2>{note?.frontmatter.title || openNotePath}</h2>
-            <button
-              type="button"
-              className="btn btn-ghost btn-icon"
-              onClick={() => setOpenNotePath(null)}
-              aria-label="Close note"
-            >
-              <IconClose size={20} />
-            </button>
-          </div>
+      <div ref={sheetRef}>
+        <Sheet title={title} onClose={() => setOpenNotePath(null)}>
+          {error && <Notice tone="danger">{error}</Notice>}
+          {!note && !error && <p className="sv-p small sv-muted">Loading note…</p>}
 
-          <div className="modal-body">
-            {error && <div className="notice notice-danger">{error}</div>}
-            {!note && !error && <p className="muted">Loading note…</p>}
+          {note && (
+            <>
+              {fullMetaLine && <p className="sv-p caption sv-muted sv-wrap">{fullMetaLine}</p>}
 
-            {note && (
-              <>
-                <div className="row-wrap">
-                  <span className="chip-static">{note.frontmatter.folder}</span>
-                  <span className="chip-static">{note.frontmatter.type}</span>
-                  {note.frontmatter.date && <span className="faint mono">{note.frontmatter.date}</span>}
-                </div>
+              {resolvedMedia.length > 0 && (
+                <RawMedia
+                  media={resolvedMedia.map((r) => r.media)}
+                  onOpen={(idx) => {
+                    const entry = resolvedMedia[idx];
+                    if (entry && 'type' in entry.media && entry.media.type === 'image') {
+                      setLightboxIdx(idx);
+                    }
+                  }}
+                />
+              )}
 
-                {note.frontmatter.tags.length > 0 && (
-                  <div className="row-wrap">
-                    {note.frontmatter.tags.map((t) => (
-                      <span key={t} className="chip-static chip-accent">#{t}</span>
-                    ))}
-                  </div>
-                )}
+              {note.rawNote && <RawNote>{note.rawNote}</RawNote>}
 
-                {mediaPaths.length > 0 && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <p className="detail-section-label">Raw Media</p>
-                    {mediaPaths.map((mp) => (
-                      <VaultMediaBlock key={mp} fs={fs} path={mp} onOpenImage={setLightboxUrl} />
-                    ))}
-                  </div>
-                )}
+              {(note.frontmatter.summary || aiPoints.length > 0) && (
+                <AIUnderstanding
+                  summary={note.frontmatter.summary || undefined}
+                  points={aiPoints}
+                  enriched={enrichedPaths.has(openNotePath) || undefined}
+                />
+              )}
 
-                {note.rawNote && (
-                  <div>
-                    <p className="detail-section-label">Raw Note (Immutable)</p>
-                    <pre className="raw-block">{note.rawNote}</pre>
-                  </div>
-                )}
+              {actionItems.length > 0 && (
+                <ActionItems items={actionItems} onToggle={(idx) => void toggleActionItem(idx)} />
+              )}
 
-                {(note.frontmatter.summary || note.aiUnderstanding) && (
-                  <div>
-                    <p className="detail-section-label">AI Understanding</p>
-                    {note.frontmatter.summary && (
-                      <p style={{ margin: '0 0 8px', fontSize: '0.92rem' }}>{note.frontmatter.summary}</p>
-                    )}
-                    {note.aiUnderstanding && <pre className="raw-block">{note.aiUnderstanding}</pre>}
-                  </div>
-                )}
+              <SearchMetadata
+                path={openNotePath}
+                visibleText={note.frontmatter.visible_text || undefined}
+                keywords={note.frontmatter.keywords}
+                entities={note.frontmatter.entities}
+              />
 
-                {note.actionItems.length > 0 && (
-                  <div>
-                    <p className="detail-section-label">Action Items</p>
-                    {note.actionItems.map((line, idx) => {
-                      const done = /^-\s*\[x\]\s+/i.test(line);
-                      const clean = line.replace(/^-\s*\[[ xX]\]\s+/, '');
-                      return (
-                        <label key={`${idx}-${clean}`} className="check-row">
-                          <input type="checkbox" checked={done} onChange={() => void toggleActionItem(idx)} />
-                          <span className={done ? 'check-done' : ''}>{clean}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
-
-                <hr className="divider" />
-
-                <div>
-                  <p className="detail-section-label">Search Metadata</p>
-                  <div className="faint mono">Path: {openNotePath}</div>
-                  {note.frontmatter.visible_text && (
-                    <div className="faint" style={{ marginTop: 4 }}>
-                      <strong>Visible text:</strong> {note.frontmatter.visible_text}
-                    </div>
-                  )}
-                  {note.frontmatter.keywords.length > 0 && (
-                    <div className="faint" style={{ marginTop: 4 }}>
-                      <strong>Keywords:</strong> {note.frontmatter.keywords.join(', ')}
-                    </div>
-                  )}
-                  {note.frontmatter.entities.length > 0 && (
-                    <div className="faint" style={{ marginTop: 4 }}>
-                      <strong>Entities:</strong> {note.frontmatter.entities.join(', ')}
-                    </div>
-                  )}
-                </div>
-
-                {!openNotePath.startsWith('Archive/') && (
-                  <div className="row" style={{ justifyContent: 'flex-end', paddingTop: 4 }}>
-                    {!confirmArchive ? (
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        onClick={() => setConfirmArchive(true)}
-                      >
-                        <IconArchive size={15} /> Archive Note
-                      </button>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => setConfirmArchive(false)}
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-danger btn-sm"
-                          onClick={() => void handleArchive()}
-                        >
-                          Confirm Archive
-                        </button>
-                      </>
-                    )}
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-        </div>
+              {!openNotePath.startsWith('Archive/') && (
+                <ArchiveAction onArchive={() => void handleArchive()} />
+              )}
+            </>
+          )}
+        </Sheet>
       </div>
 
-      {lightboxUrl && (
-        <div className="lightbox" onClick={() => setLightboxUrl(null)} role="dialog" aria-label="Full image">
-          <button
-            type="button"
-            className="btn btn-icon lightbox-close"
-            onClick={() => setLightboxUrl(null)}
-            aria-label="Close image preview"
-          >
-            <IconClose size={20} />
-          </button>
-          <img src={lightboxUrl} alt="Full size capture" />
+      {lightboxImgSrc && lightboxEntry && (
+        <div ref={lightboxRef}>
+          <Lightbox
+            src={lightboxImgSrc}
+            alt={title}
+            path={lightboxEntry.path}
+            onClose={() => setLightboxIdx(null)}
+          />
         </div>
       )}
     </>
