@@ -6,6 +6,7 @@ import {
   runAskMode,
   runCommandMode,
   runOrganizeMode,
+  runUnifiedAsk,
   executeActionPlan,
   type ActionPlanExecutionResult,
   type ActionPlanPreview,
@@ -14,6 +15,8 @@ import {
   type CommandInput,
   type CommandRunResult,
   type OrganizeQueueState,
+  type UnifiedAskInput,
+  type UnifiedAskResult,
 } from '../agent';
 import {
   BrowserVirtualFS,
@@ -64,7 +67,8 @@ interface AppContextValue {
   queueState: OrganizeQueueState;
   storageStatus: StorageStatus | null;
   pendingPlan: ActionPlanPreview | null;
-  setPendingPlan: (plan: ActionPlanPreview | null) => void;
+  pendingPlanFallback: boolean;
+  setPendingPlan: (plan: ActionPlanPreview | null, fallbackUsed?: boolean) => void;
   toast: string | null;
   showToast: (msg: string) => void;
   refreshVault: () => Promise<void>;
@@ -72,6 +76,7 @@ interface AppContextValue {
   retryBundle: (bundleId: string) => Promise<void>;
   triggerOrganizeNow: () => Promise<void>;
   askVault: (input: AskInput) => Promise<AskResponse>;
+  runUnified: (input: Omit<UnifiedAskInput, 'autoEscalateAsk' | 'preferFastModelForCommands'>) => Promise<UnifiedAskResult>;
   runCommand: (input: CommandInput) => Promise<CommandRunResult>;
   applyActionPlan: (plan: ActionPlanPreview) => Promise<ActionPlanExecutionResult>;
 }
@@ -104,8 +109,14 @@ export function AppProvider({ children, customFs }: { children: React.ReactNode;
   const [enrichedPaths, setEnrichedPaths] = useState<Set<string>>(() => new Set());
   const [queueState, setQueueState] = useState<OrganizeQueueState>({ phase: 'idle', secondsRemaining: 0 });
   const [storageStatus, setStorageStatus] = useState<StorageStatus | null>(null);
-  const [pendingPlan, setPendingPlan] = useState<ActionPlanPreview | null>(null);
+  const [pendingPlan, setPendingPlanState] = useState<ActionPlanPreview | null>(null);
+  const [pendingPlanFallback, setPendingPlanFallback] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+
+  const setPendingPlan = useCallback((plan: ActionPlanPreview | null, fallbackUsed = false) => {
+    setPendingPlanState(plan);
+    setPendingPlanFallback(plan ? fallbackUsed : false);
+  }, []);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -374,6 +385,41 @@ export function AppProvider({ children, customFs }: { children: React.ReactNode;
     [createAiDeps, fs, refreshVault, searchIndex, showToast],
   );
 
+  const runUnified = useCallback(
+    async (input: Omit<UnifiedAskInput, 'autoEscalateAsk' | 'preferFastModelForCommands'>) => {
+      const { client, mediaTransport, toolkit } = createAiDeps();
+      const res = await runUnifiedAsk(
+        {
+          ...input,
+          autoEscalateAsk: settingsRef.current.autoEscalateAsk,
+          preferFastModelForCommands: settingsRef.current.preferFastModelForCommands,
+        },
+        { fs, searchIndex, toolkit, modelClient: client, mediaTransport },
+      );
+
+      if (res.kind === 'answer' && res.response.enrichedPaths.length > 0) {
+        setEnrichedPaths((prev) => {
+          const next = new Set(prev);
+          for (const p of res.response.enrichedPaths) next.add(p);
+          return next;
+        });
+        await refreshVault();
+        showToast(
+          `Enriched ${res.response.enrichedPaths.length} note${res.response.enrichedPaths.length === 1 ? '' : 's'}`,
+        );
+      } else if (res.kind === 'command') {
+        if (res.result.status === 'executed') {
+          await refreshVault();
+          showToast('Command applied');
+        } else if (res.result.status === 'awaiting_confirmation') {
+          setPendingPlan(res.result.plan, res.result.fallbackUsed);
+        }
+      }
+      return res;
+    },
+    [createAiDeps, fs, refreshVault, searchIndex, setPendingPlan, showToast],
+  );
+
   const runCommand = useCallback(
     async (input: CommandInput) => {
       const { client, mediaTransport, toolkit } = createAiDeps();
@@ -387,16 +433,19 @@ export function AppProvider({ children, customFs }: { children: React.ReactNode;
       if (res.status === 'executed') {
         await refreshVault();
         showToast('Command applied');
+      } else if (res.status === 'awaiting_confirmation') {
+        setPendingPlan(res.plan, res.fallbackUsed);
       }
       return res;
     },
-    [createAiDeps, fs, refreshVault, searchIndex, showToast],
+    [createAiDeps, fs, refreshVault, searchIndex, setPendingPlan, showToast],
   );
 
   const applyActionPlan = useCallback(
     async (plan: ActionPlanPreview) => {
       const toolkit = createVaultToolkit(fs, searchIndex);
       const exec = await executeActionPlan(fs, plan, { searchIndex, toolkit });
+      setPendingPlan(null);
       await refreshVault();
       showToast(
         exec.failed.length > 0
@@ -405,7 +454,7 @@ export function AppProvider({ children, customFs }: { children: React.ReactNode;
       );
       return exec;
     },
-    [fs, refreshVault, searchIndex, showToast],
+    [fs, refreshVault, searchIndex, setPendingPlan, showToast],
   );
 
   const value: AppContextValue = {
@@ -431,6 +480,7 @@ export function AppProvider({ children, customFs }: { children: React.ReactNode;
     queueState,
     storageStatus,
     pendingPlan,
+    pendingPlanFallback,
     setPendingPlan,
     toast,
     showToast,
@@ -439,6 +489,7 @@ export function AppProvider({ children, customFs }: { children: React.ReactNode;
     retryBundle,
     triggerOrganizeNow,
     askVault,
+    runUnified,
     runCommand,
     applyActionPlan,
   };

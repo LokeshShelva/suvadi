@@ -1,12 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActionPlan,
+  AnswerCard,
   EmptyState,
   FilterChips,
   InputBar,
   NoteCard,
+  Notice,
   type Media,
+  type NoteCardProps,
+  type Operation,
   type Photo,
 } from '../../design-system/components.jsx';
+import type { AskResponse, PlannedOperation, SourceCard } from '../agent';
 import { formatDateYYYYMMDD, type CaptureBundleRecord, type NoteType, type SearchMatch, type VirtualFS } from '../vault';
 import { useApp, type PendingBundlePreview } from './AppContext';
 import { useVoiceRecorder } from './useVoiceRecorder';
@@ -66,6 +72,65 @@ function useResolvedMedia(fs: VirtualFS, paths: string[]): Media[] {
   }, [fs, key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return media;
+}
+
+/**
+ * Resolves source-card thumbnails for AnswerCard sources.
+ */
+function useResolvedSourceCards(fs: VirtualFS, sources: SourceCard[]): NoteCardProps[] {
+  const key = sources.map((s) => `${s.path}:${s.rawMediaPaths.join(',')}`).join('|');
+  const [cards, setCards] = useState<NoteCardProps[]>(() =>
+    sources.map((s) => ({
+      title: s.title,
+      folder: s.folder,
+      date: s.date || undefined,
+      enriched: s.enriched || undefined,
+      rawSnippet: s.rawNoteSnippet || undefined,
+    })),
+  );
+
+  useEffect(() => {
+    let active = true;
+    const urls: string[] = [];
+
+    (async () => {
+      const next: NoteCardProps[] = [];
+      for (const s of sources) {
+        const media: Media[] = [];
+        for (const p of s.rawMediaPaths.slice(0, 5)) {
+          if (isAudioPath(p)) {
+            media.push({ type: 'audio' });
+          } else if (isImagePath(p)) {
+            try {
+              const { blob } = await fs.readBinary(p);
+              if (!active) return;
+              const url = URL.createObjectURL(blob);
+              urls.push(url);
+              media.push({ type: 'image', src: url, alt: '' });
+            } catch {
+              // Skip missing thumbnail
+            }
+          }
+        }
+        next.push({
+          title: s.title,
+          folder: s.folder,
+          date: s.date || undefined,
+          enriched: s.enriched || undefined,
+          rawSnippet: s.rawNoteSnippet || undefined,
+          media,
+        });
+      }
+      if (active) setCards(next);
+    })();
+
+    return () => {
+      active = false;
+      for (const u of urls) URL.revokeObjectURL(u);
+    };
+  }, [fs, key]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  return cards;
 }
 
 function ResolvedNoteCard({
@@ -136,6 +201,22 @@ function PendingBundleCard({
   );
 }
 
+function mapOperation(op: PlannedOperation): Operation {
+  switch (op.kind) {
+    case 'write_note':
+      return {
+        op: op.allowMergeAppend ? 'merge' : op.existed ? 'update' : 'create',
+        path: op.path,
+      };
+    case 'move_file':
+      return { op: 'move', path: op.src, to: op.dest };
+    case 'archive_file':
+      return { op: 'archive', path: op.path, to: 'Archive/' };
+    case 'update_rules':
+      return { op: 'rule', rule: op.ruleText };
+  }
+}
+
 function formatDayHeading(dateStr: string, todayStr: string): string {
   if (!dateStr) return 'Earlier';
   if (dateStr === todayStr) return 'Today';
@@ -144,6 +225,11 @@ function formatDayHeading(dateStr: string, todayStr: string): string {
   const yStr = formatDateYYYYMMDD(yesterday);
   if (dateStr === yStr) return 'Yesterday';
   return dateStr;
+}
+
+interface AskedPayload {
+  text: string;
+  audio: Blob | null;
 }
 
 export function HomeScreen() {
@@ -157,8 +243,13 @@ export function HomeScreen() {
     allNotes,
     allNotesCount,
     enrichedPaths,
+    pendingPlan,
+    pendingPlanFallback,
+    setPendingPlan,
     saveDump,
     retryBundle,
+    runUnified,
+    applyActionPlan,
     setOpenNotePath,
     showToast,
   } = useApp();
@@ -167,8 +258,13 @@ export function HomeScreen() {
   const [filter, setFilter] = useState<TypeFilter>('All');
   const [photos, setPhotos] = useState<Blob[]>([]);
   const [photoPreviews, setPhotoPreviews] = useState<Photo[]>([]);
-  const [saving, setSaving] = useState(false);
+  const [busy, setBusy] = useState<'save' | 'ask' | undefined>(undefined);
+  const [applyingPlan, setApplyingPlan] = useState(false);
   const [inputError, setInputError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<{ tone: 'info' | 'success' | 'danger'; text: string } | null>(null);
+
+  const [answer, setAnswer] = useState<AskResponse | null>(null);
+  const [askedPayload, setAskedPayload] = useState<AskedPayload | null>(null);
 
   const cameraRef = useRef<HTMLInputElement>(null);
   const galleryRef = useRef<HTMLInputElement>(null);
@@ -189,6 +285,8 @@ export function HomeScreen() {
     };
   }, [photos]);
 
+  const sourceCards = useResolvedSourceCards(fs, answer?.sources ?? []);
+
   const addPhotoFiles = (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
     setPhotos((prev) => [...prev, ...Array.from(fileList)]);
@@ -196,9 +294,10 @@ export function HomeScreen() {
   };
 
   const handleSave = async () => {
-    if (saving || (!draft.trim() && photos.length === 0 && !voice.audioBlob)) return;
-    setSaving(true);
+    if (busy || (!draft.trim() && photos.length === 0 && !voice.audioBlob)) return;
+    setBusy('save');
     setInputError(null);
+    setStatusNotice(null);
     try {
       await saveDump({
         text: draft.trim() || undefined,
@@ -208,18 +307,107 @@ export function HomeScreen() {
       setDraft('');
       setPhotos([]);
       voice.clear();
+      setAnswer(null);
+      setAskedPayload(null);
     } catch (err) {
       setInputError(
         err instanceof Error ? err.message : 'Could not save to this device. Your draft is still here.',
       );
     } finally {
-      setSaving(false);
+      setBusy(undefined);
     }
   };
 
-  const handleAsk = () => {
-    if (!query && !voice.audioBlob) return;
-    showToast('Ask & Answer view will be wired in Step 3.');
+  const handleAsk = async () => {
+    if (busy || (!query && !voice.audioBlob)) return;
+    setBusy('ask');
+    setInputError(null);
+    setStatusNotice(null);
+    setAnswer(null);
+    const snapshot: AskedPayload = { text: query, audio: voice.audioBlob };
+
+    try {
+      const outcome = await runUnified({
+        text: snapshot.text || undefined,
+        audio: snapshot.audio ?? undefined,
+      });
+
+      if (outcome.kind === 'answer') {
+        setAnswer(outcome.response);
+        setAskedPayload(snapshot);
+        setDraft('');
+        voice.clear();
+      } else {
+        const cmd = outcome.result;
+        setAskedPayload(null);
+        if (cmd.status === 'awaiting_confirmation') {
+          setDraft('');
+          voice.clear();
+        } else if (cmd.status === 'executed') {
+          setDraft('');
+          voice.clear();
+          setStatusNotice({
+            tone: 'success',
+            text: `Applied ${cmd.execution?.appliedCount ?? 0} change(s): ${cmd.summary}`,
+          });
+        } else {
+          setStatusNotice({ tone: 'info', text: cmd.summary });
+          setDraft('');
+          voice.clear();
+        }
+      }
+    } catch (err) {
+      setInputError(err instanceof Error ? err.message : 'Request failed. Your draft is still here.');
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const handleSaveInstead = async () => {
+    if (!askedPayload || busy) return;
+    setBusy('save');
+    setInputError(null);
+    try {
+      await saveDump({
+        text: askedPayload.text || undefined,
+        audio: askedPayload.audio ? [askedPayload.audio] : [],
+      });
+      setAnswer(null);
+      setAskedPayload(null);
+    } catch (err) {
+      setInputError(err instanceof Error ? err.message : 'Could not save note.');
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const handleApplyPlan = async () => {
+    if (!pendingPlan || applyingPlan) return;
+    setApplyingPlan(true);
+    setStatusNotice(null);
+    try {
+      const exec = await applyActionPlan(pendingPlan);
+      setStatusNotice({
+        tone: exec.failed.length > 0 ? 'danger' : 'success',
+        text:
+          exec.failed.length > 0
+            ? `Applied ${exec.appliedCount} operation(s), ${exec.failed.length} failed.`
+            : `Applied ${exec.appliedCount} operation(s).`,
+      });
+    } catch (err) {
+      setStatusNotice({
+        tone: 'danger',
+        text: err instanceof Error ? err.message : 'Could not apply plan.',
+      });
+    } finally {
+      setApplyingPlan(false);
+    }
+  };
+
+  const handleCancelPlan = () => {
+    setPendingPlan(null);
+    setStatusNotice({ tone: 'info', text: 'Cancelled. No files were changed.' });
+    showToast('Plan cancelled');
   };
 
   const activeBundles = useMemo(
@@ -251,6 +439,12 @@ export function HomeScreen() {
     }
     return groups;
   }, [allNotes, todayStr]);
+
+  const planWarnings = useMemo(() => {
+    if (!pendingPlan) return [];
+    // ActionPlan component already renders the fixed "No undo/rollback in v1" heading
+    return pendingPlan.warnings.filter((w) => !w.toLowerCase().includes('no undo/rollback'));
+  }, [pendingPlan]);
 
   return (
     <>
@@ -305,8 +499,37 @@ export function HomeScreen() {
               ))
             )}
           </>
+        ) : pendingPlan ? (
+          <ActionPlan
+            summary={pendingPlan.summary}
+            reasons={pendingPlan.confirmationReasons}
+            warnings={planWarnings}
+            operations={pendingPlan.operations.map(mapOperation)}
+            fallback={pendingPlanFallback || undefined}
+            applying={applyingPlan}
+            onCancel={handleCancelPlan}
+            onApply={() => void handleApplyPlan()}
+          />
+        ) : answer ? (
+          <AnswerCard
+            question={askedPayload?.text || answer.interpretedQuery}
+            found={!answer.notFound}
+            reinspected={answer.reInspectedPaths.length > 0}
+            enriched={answer.enrichedPaths.length > 0}
+            fallback={answer.fallbackUsed}
+            sources={sourceCards}
+            onOpenSource={(idx) => {
+              const src = answer.sources[idx];
+              if (src) setOpenNotePath(src.path);
+            }}
+            onSaveInstead={() => void handleSaveInstead()}
+          >
+            {answer.answer}
+          </AnswerCard>
         ) : (
           <>
+            {statusNotice && <Notice tone={statusNotice.tone}>{statusNotice.text}</Notice>}
+
             {activeBundles.length > 0 && (
               <section className="sv-stack" aria-label="Pending captures">
                 <h2 className="sv-h caption sv-muted">Today</h2>
@@ -365,8 +588,8 @@ export function HomeScreen() {
         onCamera={() => cameraRef.current?.click()}
         onGallery={() => galleryRef.current?.click()}
         onSave={() => void handleSave()}
-        onAsk={handleAsk}
-        busy={saving ? 'save' : undefined}
+        onAsk={() => void handleAsk()}
+        busy={busy}
         canAsk={online && hasKey}
         error={inputError ?? undefined}
       />
