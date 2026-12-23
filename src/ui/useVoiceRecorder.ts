@@ -1,23 +1,26 @@
-import { useEffect, useRef, useState } from 'react';
-import { selectAudioCodec } from '../../lib/mediaProbe';
-import { IconClose, IconMic, IconStop } from './Icons';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { selectAudioCodec } from '../lib/mediaProbe';
+import type { VoiceRecorderProps } from '../../design-system/components.jsx';
 
-interface VoiceRecorderProps {
+export interface VoiceRecorderController {
   audioBlob: Blob | null;
-  onChange: (blob: Blob | null) => void;
-  compact?: boolean;
-  label?: string;
+  durationSec: number;
+  voiceProps: VoiceRecorderProps;
+  startRecording: () => Promise<void>;
+  stopRecording: () => void;
+  clear: () => void;
+  restore: (blob: Blob | null, duration?: number) => void;
 }
 
-function formatTimer(seconds: number): string {
-  const mins = Math.floor(seconds / 60);
-  const secs = seconds % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-}
-
-export function VoiceRecorder({ audioBlob, onChange, compact = false, label = 'Voice' }: VoiceRecorderProps) {
+/**
+ * Headless voice recorder wrapping MediaRecorder + codec selection.
+ * Returns props formatted directly for design-system InputBar / VoiceRecorder.
+ */
+export function useVoiceRecorder(): VoiceRecorderController {
+  const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
   const [recording, setRecording] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  const [durationSec, setDurationSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
@@ -25,6 +28,7 @@ export function VoiceRecorder({ audioBlob, onChange, compact = false, label = 'V
   const streamRef = useRef<MediaStream | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  const elapsedRef = useRef(0);
 
   useEffect(() => {
     if (!audioBlob) {
@@ -48,7 +52,7 @@ export function VoiceRecorder({ audioBlob, onChange, compact = false, label = 'V
     };
   }, []);
 
-  const stopRecording = () => {
+  const stopRecording = useCallback(() => {
     if (timerRef.current) {
       clearInterval(timerRef.current);
       timerRef.current = null;
@@ -57,9 +61,9 @@ export function VoiceRecorder({ audioBlob, onChange, compact = false, label = 'V
       recorderRef.current.stop();
     }
     setRecording(false);
-  };
+  }, []);
 
-  const startRecording = async () => {
+  const startRecording = useCallback(async () => {
     setError(null);
     if (
       typeof navigator === 'undefined' ||
@@ -90,14 +94,21 @@ export function VoiceRecorder({ audioBlob, onChange, compact = false, label = 'V
         chunksRef.current = [];
         stream.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
-        if (finalBlob.size > 0) onChange(finalBlob);
+        if (finalBlob.size > 0) {
+          setDurationSec(elapsedRef.current);
+          setAudioBlob(finalBlob);
+        }
       };
 
       recorderRef.current = recorder;
       recorder.start(250);
+      elapsedRef.current = 0;
       setElapsed(0);
       setRecording(true);
-      timerRef.current = setInterval(() => setElapsed((prev) => prev + 1), 1000);
+      timerRef.current = setInterval(() => {
+        elapsedRef.current += 1;
+        setElapsed(elapsedRef.current);
+      }, 1000);
     } catch (err) {
       setError(
         err instanceof Error && err.name === 'NotAllowedError'
@@ -105,60 +116,51 @@ export function VoiceRecorder({ audioBlob, onChange, compact = false, label = 'V
           : 'Could not start recording. Check microphone availability.',
       );
     }
-  };
+  }, []);
 
+  const clear = useCallback(() => {
+    setAudioBlob(null);
+    setDurationSec(0);
+    setError(null);
+  }, []);
+
+  const restore = useCallback((blob: Blob | null, duration = 0) => {
+    setAudioBlob(blob);
+    setDurationSec(duration);
+    setError(null);
+  }, []);
+
+  let voiceProps: VoiceRecorderProps;
   if (recording) {
-    return (
-      <div className="voice-pill" role="status" aria-live="polite">
-        <div className="row-between">
-          <div className="row">
-            <span className="recording-dot" />
-            <span className="timer">{formatTimer(elapsed)}</span>
-            <span className="faint">Recording…</span>
-          </div>
-          <button type="button" className="btn btn-danger btn-sm" onClick={stopRecording}>
-            <IconStop size={14} /> Stop
-          </button>
-        </div>
-      </div>
-    );
+    voiceProps = {
+      state: 'recording',
+      seconds: elapsed,
+      onStop: stopRecording,
+    };
+  } else if (error) {
+    voiceProps = {
+      state: 'error',
+      error,
+    };
+  } else if (audioBlob && previewUrl) {
+    voiceProps = {
+      state: 'attached',
+      src: previewUrl,
+      duration: durationSec,
+      sizeKb: Math.max(1, Math.round(audioBlob.size / 1024)),
+      onRemove: clear,
+    };
+  } else {
+    voiceProps = { state: 'idle' };
   }
 
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-      {!audioBlob && (
-        <button
-          type="button"
-          className={compact ? 'btn btn-secondary btn-icon' : 'btn btn-secondary'}
-          onClick={() => void startRecording()}
-          aria-label={`Record ${label}`}
-          title={`Record ${label}`}
-        >
-          <IconMic size={18} />
-          {!compact && <span>{label}</span>}
-        </button>
-      )}
-
-      {audioBlob && previewUrl && (
-        <div className="voice-pill">
-          <div className="row-between">
-            <span className="faint mono">
-              Voice attached · {Math.max(1, Math.round(audioBlob.size / 1024))} KB
-            </span>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => onChange(null)}
-              aria-label="Remove recording"
-            >
-              <IconClose size={15} /> Remove
-            </button>
-          </div>
-          <audio controls src={previewUrl} preload="metadata" />
-        </div>
-      )}
-
-      {error && <p className="faint" style={{ color: 'var(--danger)' }}>{error}</p>}
-    </div>
-  );
+  return {
+    audioBlob,
+    durationSec,
+    voiceProps,
+    startRecording,
+    stopRecording,
+    clear,
+    restore,
+  };
 }

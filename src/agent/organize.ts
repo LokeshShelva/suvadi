@@ -42,6 +42,7 @@ export interface OrganizeOptions {
   mediaTransport: MediaTransport;
   model?: string;
   maxTurns?: number;
+  bundleId?: string;
   onToolCall?: (name: string, args: Record<string, unknown>, turn: number) => void;
 }
 
@@ -132,7 +133,10 @@ export async function runOrganizeMode(options: OrganizeOptions): Promise<Organiz
   const { fs, searchIndex, modelClient, mediaTransport } = options;
   const toolkit = options.toolkit ?? createVaultToolkit(fs, searchIndex);
 
-  const pendingBundles = await fs.listBundles('in_inbox');
+  const allPending = await fs.listBundles('in_inbox');
+  const pendingBundles = options.bundleId
+    ? allPending.filter((b) => b.id === options.bundleId)
+    : allPending;
   if (pendingBundles.length === 0) {
     return {
       processedCount: 0,

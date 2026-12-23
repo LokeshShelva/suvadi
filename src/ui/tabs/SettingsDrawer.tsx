@@ -1,28 +1,45 @@
 import { useEffect, useState } from 'react';
+import {
+  ActivityLog,
+  ApiKeyCard,
+  Button,
+  MetaFiles,
+  Notice,
+  Sheet,
+  StorageCard,
+  Toggle,
+} from '../../../design-system/components.jsx';
 import { GeminiClient } from '../../agent';
 import { VAULT_META_FILES, downloadVaultZip } from '../../vault';
 import { formatBytes, isIosNonStandalone } from '../../lib/settings';
 import { useApp } from '../AppContext';
-import { IconAlert, IconClose, IconDownload } from '../components/Icons';
+import { useDialogA11y } from '../useDialogA11y';
 
 export function SettingsDrawer() {
   const {
     fs,
+    online,
     settings,
     updateSettings,
     storageStatus,
+    allNotesCount,
+    runCommand,
     setSettingsOpen,
     showToast,
   } = useApp();
 
-  const [keyDraft, setKeyDraft] = useState(settings.apiKey);
-  const [showKey, setShowKey] = useState(false);
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
-  const [exporting, setExporting] = useState(false);
-  const [exportProgress, setExportProgress] = useState('');
+  const sheetRef = useDialogA11y(true, () => setSettingsOpen(false));
 
-  const [activeMeta, setActiveMeta] = useState<'RULES' | 'INDEX' | 'LOG'>('RULES');
+  const [keyDraft, setKeyDraft] = useState(settings.apiKey);
+  const [keyStatus, setKeyStatus] = useState<'testing' | 'ok' | 'error' | undefined>(undefined);
+  const [keyMessage, setKeyMessage] = useState<string | undefined>(undefined);
+  const [exportProgress, setExportProgress] = useState<string | undefined>(undefined);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  const [tidying, setTidying] = useState(false);
+  const [tidyNotice, setTidyNotice] = useState<{ tone: 'info' | 'success' | 'danger'; text: string } | null>(null);
+
+  const [activeMeta, setActiveMeta] = useState<string>(VAULT_META_FILES.RULES);
   const [rulesDraft, setRulesDraft] = useState('');
   const [indexText, setIndexText] = useState('');
   const [logText, setLogText] = useState('');
@@ -38,35 +55,38 @@ export function SettingsDrawer() {
       setIndexText(i);
       setLogText(l);
     })();
-  }, [fs]);
+  }, [fs, allNotesCount]);
 
   const handleSaveKey = () => {
     updateSettings({ apiKey: keyDraft.trim() });
-    setTestResult(null);
+    setKeyStatus(undefined);
+    setKeyMessage(undefined);
     showToast('API key saved locally');
   };
 
   const handleTestKey = async () => {
     const key = keyDraft.trim();
     if (!key) {
-      setTestResult({ ok: false, msg: 'Enter an API key first.' });
+      setKeyStatus('error');
+      setKeyMessage('Enter an API key first.');
       return;
     }
-    setTesting(true);
-    setTestResult(null);
+    setKeyStatus('testing');
+    setKeyMessage(undefined);
     try {
       const client = new GeminiClient({ apiKey: key });
       const res = await client.testConnection();
       if (res.ok) {
         updateSettings({ apiKey: key });
-        setTestResult({ ok: true, msg: `Connected via ${res.modelUsed}` });
+        setKeyStatus('ok');
+        setKeyMessage(`Connected via ${res.modelUsed}`);
       } else {
-        setTestResult({ ok: false, msg: res.error });
+        setKeyStatus('error');
+        setKeyMessage(res.error);
       }
     } catch (err) {
-      setTestResult({ ok: false, msg: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setTesting(false);
+      setKeyStatus('error');
+      setKeyMessage(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -76,18 +96,40 @@ export function SettingsDrawer() {
   };
 
   const handleExport = async () => {
-    setExporting(true);
-    setExportProgress('Preparing archive…');
+    setExportError(null);
+    setExportProgress('0/0');
     try {
       const res = await downloadVaultZip(fs, (done, total) => {
-        setExportProgress(`Packing ${done}/${total} files…`);
+        setExportProgress(`${done}/${total}`);
       });
       showToast(`Exported ${res.fileName}`);
-      setExportProgress('');
+      setExportProgress(undefined);
     } catch (err) {
-      setExportProgress(err instanceof Error ? err.message : String(err));
+      setExportProgress(undefined);
+      setExportError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleTidyFolders = async () => {
+    if (tidying) return;
+    setTidying(true);
+    setTidyNotice(null);
+    try {
+      const res = await runCommand({ preset: 'tidy_folders' });
+      if (res.status === 'awaiting_confirmation') {
+        setSettingsOpen(false);
+      } else if (res.status === 'no_changes') {
+        setTidyNotice({ tone: 'info', text: res.summary || 'Folders are already tidy.' });
+      } else {
+        setTidyNotice({ tone: 'success', text: res.summary || 'Tidy pass applied.' });
+      }
+    } catch (err) {
+      setTidyNotice({
+        tone: 'danger',
+        text: err instanceof Error ? err.message : 'Tidy Folders failed.',
+      });
     } finally {
-      setExporting(false);
+      setTidying(false);
     }
   };
 
@@ -95,183 +137,112 @@ export function SettingsDrawer() {
   const quota = storageStatus?.quotaBytes ?? 0;
   const pct = quota > 0 ? Math.min(100, Math.round((used / quota) * 100)) : 0;
   const showIosNudge = isIosNonStandalone() && !settings.iosNudgeDismissed;
+  const hasKey = settings.apiKey.trim().length > 0;
+
+  const logLines = logText
+    .split('\n')
+    .filter((l) => l.startsWith('- '))
+    .map((l) => l.slice(2))
+    .reverse();
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Settings">
-      <div className="modal-sheet">
-        <div className="modal-header">
-          <h2>Settings &amp; Vault</h2>
-          <button
-            type="button"
-            className="btn btn-ghost btn-icon"
-            onClick={() => setSettingsOpen(false)}
-            aria-label="Close settings"
-          >
-            <IconClose size={20} />
-          </button>
-        </div>
+    <div ref={sheetRef}>
+      <Sheet title="Settings & Vault" onClose={() => setSettingsOpen(false)}>
+        <Notice tone="warning">
+          <b>You are on Gemini&apos;s Free tier.</b> Google may use what you send to improve its products.
+          Limits are about 500 requests a day on Flash-Lite and 20 on 3.8 Flash. Use test data until you upgrade to Paid.
+        </Notice>
 
-        <div className="modal-body">
-          {/* Free-tier notice */}
-          <div className="notice notice-warn">
-            <IconAlert size={18} />
-            <span>
-              <strong>Free-tier note:</strong> Gemini Free-tier content may be used by Google to improve products and
-              has tighter daily caps (~500 RPD Flash-Lite / ~20 RPD 3.8 Flash). Use test data until switching to Paid.
-            </span>
-          </div>
-
-          {showIosNudge && (
-            <div className="notice">
-              <div style={{ flex: 1 }}>
-                <strong>iPhone tip:</strong> Tap Share → <strong>Add to Home Screen</strong> so iOS keeps your Vault
-                storage persistent and enables standalone PWA mode.
-              </div>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => updateSettings({ iosNudgeDismissed: true })}
-              >
-                Got it
-              </button>
-            </div>
-          )}
-
-          {/* API Key */}
-          <div className="card">
-            <div className="detail-section-label" style={{ margin: 0 }}>Gemini API Key (Stored On-Device)</div>
-            <div className="row">
-              <input
-                id="settings-api-key"
-                type={showKey ? 'text' : 'password'}
-                placeholder="AIza…"
-                value={keyDraft}
-                onChange={(e) => setKeyDraft(e.target.value)}
-                autoComplete="off"
-              />
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => setShowKey((s) => !s)}
-              >
-                {showKey ? 'Hide' : 'Show'}
-              </button>
-            </div>
-            <div className="row">
-              <button type="button" className="btn btn-primary btn-sm" onClick={handleSaveKey}>
-                Save Key
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={testing}
-                onClick={() => void handleTestKey()}
-              >
-                {testing ? 'Testing…' : 'Test Connection'}
-              </button>
-            </div>
-            {testResult && (
-              <p className="faint" style={{ color: testResult.ok ? 'var(--success)' : 'var(--danger)' }}>
-                {testResult.msg}
-              </p>
-            )}
-          </div>
-
-          {/* Model preferences */}
-          <div className="card">
-            <div className="detail-section-label" style={{ margin: 0 }}>Model Routing</div>
-            <label className="toggle-row">
-              <div>
-                <div style={{ fontSize: '0.9rem', fontWeight: 600 }}>Use Flash-Lite for Commands</div>
-                <div className="faint">Saves Free-tier quota (~500 RPD vs ~20 RPD on 3.8 Flash).</div>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.preferFastModelForCommands}
-                onChange={(e) => updateSettings({ preferFastModelForCommands: e.target.checked })}
-              />
-            </label>
-            <label className="toggle-row">
-              <div>
-                <div style={{ fontSize: '0.9rem', fontWeight: 600 }}>Escalate Ask to 3.8 Flash</div>
-                <div className="faint">Auto-falls back to Flash-Lite on HTTP 429.</div>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.autoEscalateAsk}
-                onChange={(e) => updateSettings({ autoEscalateAsk: e.target.checked })}
-              />
-            </label>
-          </div>
-
-          {/* Storage & Backup */}
-          <div className="card">
-            <div className="row-between">
-              <div className="detail-section-label" style={{ margin: 0 }}>Storage &amp; Backup</div>
-              <span className={`chip-static ${storageStatus?.persisted ? 'chip-success' : 'chip-warn'}`}>
-                {storageStatus?.persisted ? 'Persistent' : 'Best-effort'}
+        {showIosNudge && (
+          <Notice tone="info">
+            <div className="sv-stack">
+              <span>
+                <b>iPhone tip:</b> Tap Share → <b>Add to Home Screen</b> so iOS keeps your Vault storage
+                persistent and enables standalone PWA mode.
               </span>
-            </div>
-            <div className="faint mono">
-              {formatBytes(storageStatus?.usageBytes ?? null)} used of {formatBytes(storageStatus?.quotaBytes ?? null)}
-              {quota > 0 ? ` (${pct}%)` : ''}
-            </div>
-            {quota > 0 && (
-              <div className="storage-bar">
-                <div className="storage-fill" style={{ width: `${pct}%` }} />
+              <div>
+                <Button variant="quiet" onClick={() => updateSettings({ iosNudgeDismissed: true })}>
+                  Got it
+                </Button>
               </div>
-            )}
-            {pct >= 80 && (
-              <p className="faint" style={{ color: 'var(--warn)' }}>
-                Storage is above 80% full — export a backup `.zip` and archive older items.
-              </p>
-            )}
-            <button
-              id="export-zip-btn"
-              type="button"
-              className="btn btn-secondary"
-              disabled={exporting}
-              onClick={() => void handleExport()}
-            >
-              <IconDownload size={16} />
-              {exporting ? exportProgress || 'Exporting…' : 'Export Obsidian Vault (.zip)'}
-            </button>
-          </div>
-
-          {/* _meta/* Viewer / Editor */}
-          <div className="card">
-            <div className="row-wrap">
-              {(['RULES', 'INDEX', 'LOG'] as const).map((tab) => (
-                <button
-                  key={tab}
-                  type="button"
-                  className={`chip ${activeMeta === tab ? 'active' : ''}`}
-                  onClick={() => setActiveMeta(tab)}
-                >
-                  _meta/{tab}.md
-                </button>
-              ))}
             </div>
+          </Notice>
+        )}
 
-            {activeMeta === 'RULES' ? (
-              <>
-                <textarea
-                  value={rulesDraft}
-                  onChange={(e) => setRulesDraft(e.target.value)}
-                  style={{ minHeight: 160, fontFamily: 'var(--font-mono)', fontSize: '0.78rem' }}
-                />
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleSaveRules()}>
-                  Save RULES.md
-                </button>
-              </>
-            ) : activeMeta === 'INDEX' ? (
-              <pre className="meta-pre">{indexText || '(empty)'}</pre>
-            ) : (
-              <pre className="meta-pre">{logText || '(empty)'}</pre>
-            )}
-          </div>
+        <ApiKeyCard
+          value={keyDraft}
+          onChange={setKeyDraft}
+          status={keyStatus}
+          message={keyMessage}
+          onSave={handleSaveKey}
+          onTest={() => void handleTestKey()}
+        />
+
+        <hr className="sv-divider" />
+
+        <div className="sv-stack">
+          <Toggle
+            label="Use Flash-Lite for Commands"
+            hint="Saves Free-tier quota (~500 RPD vs ~20 RPD on 3.8 Flash)."
+            checked={settings.preferFastModelForCommands}
+            onChange={(checked) => updateSettings({ preferFastModelForCommands: checked })}
+          />
+          <Toggle
+            label="Escalate Ask to 3.8 Flash"
+            hint="Auto-falls back to Flash-Lite on HTTP 429."
+            checked={settings.autoEscalateAsk}
+            onChange={(checked) => updateSettings({ autoEscalateAsk: checked })}
+          />
         </div>
-      </div>
+
+        <hr className="sv-divider" />
+
+        <div className="sv-stack">
+          <StorageCard
+            persistent={Boolean(storageStatus?.persisted)}
+            used={formatBytes(storageStatus?.usageBytes ?? null)}
+            quota={formatBytes(storageStatus?.quotaBytes ?? null)}
+            percent={pct}
+            exporting={exportProgress}
+            onExport={() => void handleExport()}
+          />
+          {exportError && <Notice tone="danger">{exportError}</Notice>}
+        </div>
+
+        <hr className="sv-divider" />
+
+        <section className="sv-stack">
+          <h3 className="sv-h heading">Tidy Folders</h3>
+          <p className="sv-p small sv-muted">
+            Finds near-duplicate folders and tags. You approve the plan first.
+          </p>
+          <Button
+            full
+            busy={tidying}
+            disabled={!online || !hasKey}
+            onClick={() => void handleTidyFolders()}
+          >
+            {tidying ? 'Checking folders…' : 'Tidy Folders'}
+          </Button>
+          {tidyNotice && <Notice tone={tidyNotice.tone}>{tidyNotice.text}</Notice>}
+        </section>
+
+        <hr className="sv-divider" />
+
+        <MetaFiles
+          files={{
+            [VAULT_META_FILES.RULES]: rulesDraft,
+            [VAULT_META_FILES.INDEX]: indexText,
+            [VAULT_META_FILES.LOG]: logText,
+          }}
+          active={activeMeta}
+          onActive={setActiveMeta}
+          onChangeRules={setRulesDraft}
+          onSaveRules={() => void handleSaveRules()}
+        />
+
+        <ActivityLog lines={logLines} />
+      </Sheet>
     </div>
   );
 }
